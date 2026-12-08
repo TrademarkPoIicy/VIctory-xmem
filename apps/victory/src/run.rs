@@ -82,6 +82,17 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Hardware ray tracing (`VICTORY_HW_RT=1`, off by default): the
+    // translator's lift, the builder tap, the host structures and their
+    // binding. Checked in play by its loss counters (all 0 over the check
+    // runs) and the card's time on the trace passes; not yet hit for hit
+    // against the console's own walk on a captured frame.
+    if victory_shader::emit::hw_rt() {
+        tracing::info!(
+            "VICTORY_HW_RT=1: hardware ray tracing (loss counters in the frame-rate lines; not yet checked hit for hit)"
+        );
+    }
+
     // lsfg-vk (frame generation layer, on when run.sh was given LSFGVK_PROFILE or LSFG_PROCESS) for this
     // process alone. The Windows-side environment set here is what Wine hands our children (pipeline
     // workers, probes): their Vulkan devices have no swapchain (lsfg-vk 1.0 refuses those) and the layer
@@ -95,6 +106,20 @@ pub fn run(
             std::env::remove_var("LSFGVK_PROFILE");
             std::env::remove_var("LSFG_PROCESS");
             std::env::set_var("VICTORY_LSFG", "1");
+            // For the overlay's frame generation tag (framegen::hud_tag).
+            std::env::set_var("VICTORY_FG_LAYER", "lsfg");
+        }
+    }
+    // MAKO Renderer (run.sh's VICTORY_MAKO: started through mako-launch, which sets ENABLE_MAKO), the same
+    // way: its layer in this process alone, and the native pipeline key saved by the last run without a
+    // frame generation layer (`VICTORY_LSFG`), for the workers' pipelines to keep matching.
+    if std::env::var_os("ENABLE_MAKO").is_some_and(|v| v == "1") {
+        // SAFETY: as above, before any thread of ours is started.
+        unsafe {
+            std::env::set_var("DISABLE_MAKO", "1");
+            std::env::remove_var("ENABLE_MAKO");
+            std::env::set_var("VICTORY_LSFG", "1");
+            std::env::set_var("VICTORY_FG_LAYER", "mako");
         }
     }
     if execute {
@@ -295,6 +320,10 @@ pub fn run(
     // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    // With VICTORY_HW_RT=1 the title's structure builder's build, rehydrate
+    // and copy calls run as before and are then handed to the host's
+    // hardware ray tracing (bound as before otherwise).
+    let with_dlls = victory_hle::modules::xboxbvh::TapBuilder { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -732,6 +761,8 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too
                 // (VICTORY_SKIP_BINK; bound as before otherwise).
                 let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
+                // And the structure builder's tap (VICTORY_HW_RT=1).
+                let resolver = victory_hle::modules::xboxbvh::TapBuilder { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

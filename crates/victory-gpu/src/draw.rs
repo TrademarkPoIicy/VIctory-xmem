@@ -704,6 +704,10 @@ pub(crate) struct State {
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
     reflection_miss: Option<ID3D12Resource>,
+    /// Between the marks of a call of the title's structure builder that is
+    /// skipped (`crate::builder_lean::skipping`): the builder's dispatches
+    /// are dropped. Not kept over a reset.
+    builder_skip: bool,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1469,6 +1473,11 @@ impl State {
         self.quad_classed = None;
     }
 
+    /// A mark of builder skipping at its place in the list.
+    pub(crate) fn set_builder_skip(&mut self, on: bool) {
+        self.builder_skip = on;
+    }
+
     /// Console quad sample mask (slot 142, vt+0x470): 16 sample-enable bits
     /// per pixel of a 2x2 quad, active until the next pipeline set.
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
@@ -1840,9 +1849,9 @@ impl State {
                     match handle.checked_sub(space).filter(|&at| at < 0xE000_0000) {
                         Some(direct) => {
                             crate::records::count(crate::records::UNPLANNED, 1);
-                            direct as u32
+                            crate::records::remap_locator(*handle, direct as u32)
                         }
-                        None => 0,
+                        None => crate::records::null_locator(),
                     }
                 }
                 Some(heap) => (handle - heap.start) as u32,
@@ -1851,7 +1860,7 @@ impl State {
                         handle = format_args!("{handle:#x}"),
                         "descriptor table outside the bound heaps"
                     );
-                    0
+                    crate::records::null_locator()
                 }
             },
             (Some(Root::Constants(c)), RootType::Constants) => {
@@ -1865,7 +1874,11 @@ impl State {
                     ?root,
                     "a shader reads a root argument the title did not set"
                 );
-                0
+                if root == RootType::Table {
+                    crate::records::null_locator()
+                } else {
+                    0
+                }
             }
         }
     }
@@ -1891,11 +1904,14 @@ impl State {
         }
         if kind == victory_shader::emit::USER_RECORDS {
             return match self.heaps[0] {
-                0 => 0,
-                h => crate::descriptor::heap(h as This)
-                    .start
-                    .wrapping_sub(u64::from(victory_shader::emit::RECORDS_SPACE))
-                    as u32,
+                0 => crate::records::null_locator(),
+                h => {
+                    let start = crate::descriptor::heap(h as This).start;
+                    let direct = start
+                        .wrapping_sub(u64::from(victory_shader::emit::RECORDS_SPACE))
+                        as u32;
+                    crate::records::remap_locator(start, direct)
+                }
             };
         }
         if kind == victory_shader::emit::USER_VIEW_HEAP_START
@@ -2256,6 +2272,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            list.mark_indexed();
             self.index_set = direct.is_some().then_some(self.index_stamp);
         }
         const RENDER_TARGET: u32 = 0x4;
@@ -2314,6 +2331,7 @@ impl State {
             self.walls_census(p, compute);
         }
         let canon = crate::records::canon();
+        crate::records::ensure_heap_copy();
         {
             static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
             let frame = crate::frame::current();
@@ -2583,6 +2601,53 @@ impl State {
                             },
                             None => {
                                 once!("a shader picks buffers from a view heap that is not set")
+                            }
+                        }
+                        continue;
+                    }
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // (`VICTORY_HW_RT=1`, only there in a
+                        // translation): the host structure of the console
+                        // structure whose address is in the descriptor the
+                        // title's table holds there (the empty one, counted,
+                        // if none was built). (Port of VIctory-NVIDIA PR #3706.)
+                        let source = t.ray_queries.tlas_srvs.iter().find(|&&(s, _, _)| s == slot);
+                        let console_va =
+                            source.map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        // (Diagnostics, logged once per missed address: the
+                        // program, and the descriptor the address came from.)
+                        let describe = || {
+                            let view = source.and_then(|&(_, table, dword)| {
+                                match self.roots_ref(compute).get(usize::from(table)) {
+                                    Some(&Root::Table(at)) => crate::descriptor::view(at + u64::from(dword) * 4),
+                                    _ => None,
+                                }
+                            });
+                            format!(
+                                "program {} slot {slot} source (table, dword) {:?} view {view:?}",
+                                stage.shader.hash,
+                                source.map(|&(_, table, dword)| (table, dword)),
+                            )
+                        };
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va, describe);
+                        if gpu == 0 {
+                            once!(
+                                slot,
+                                "a lifted ray query, but no hardware ray tracing on the card (no DXR 1.1): its \
+                                 dispatches are dropped; run without VICTORY_HW_RT=1"
+                            );
+                            return false;
+                        }
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
                             }
                         }
                         continue;
@@ -3042,10 +3107,11 @@ impl State {
                 // PortHeap above the GPU's direct 3.5 GiB reach: copy the table
                 // into the reachable aside ring, just like CPU-only reservations.
                 let n = group.max_dword / 8 + 1;
-                if self.heap_of(table).is_some_and(|h| {
-                    h.index(table)
-                        .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
-                }) && let Some(copy) = self.beside(list, table, n, &[])
+                if let Some(avail) = self
+                    .heap_of(table)
+                    .and_then(|h| h.index(table).map(|i| h.count().saturating_sub(i)))
+                    .filter(|&avail| avail > 0)
+                    && let Some(copy) = self.beside_n(list, table, n, avail.min(n), &[])
                 {
                     made.push((
                         group.slot,
@@ -3062,14 +3128,58 @@ impl State {
             let len = u64::from(group.max_dword) * 4 + 32;
             crate::um::lazy::want(table as usize, len as usize, crate::um::lazy::Who::Table);
             // A table in the view heap that has a copy on the card is read
-            // there: its pages in title memory are not the card's to heat.
-            if !crate::records::in_copy(table, len) {
+            // there: its pages in title memory are not the card's to heat, and
+            // we pass the `heap_copy` locator straight to the shader so it
+            // needs zero per-descriptor remap SALU. When `copy_wanted()` is on,
+            // any table outside `heap_copy` is copied into `aside` so every
+            // GPU-read slot holds pre-validated card records.
+            if crate::records::in_copy(table, len) {
+                let remapped = crate::records::remap_locator(table, direct as u32);
+                made.push((
+                    group.slot,
+                    self.scan(list, c, group, table, remapped, false, compute),
+                ));
+            } else if crate::records::copy_wanted() {
+                let n = group.max_dword / 8 + 1;
+                if let Some(avail) = self
+                    .heap_of(table)
+                    .and_then(|h| h.index(table).map(|i| h.count().saturating_sub(i)))
+                    .filter(|&avail| avail > 0)
+                    && let Some(copy) = self.beside_n(list, table, n, avail.min(n), &[])
+                {
+                    made.push((
+                        group.slot,
+                        self.scan(list, c, group, table, copy, true, compute),
+                    ));
+                    continue;
+                }
+                if victory_shader::emit::records_vsharp() {
+                    made.push((
+                        group.slot,
+                        self.scan(
+                            list,
+                            c,
+                            group,
+                            table,
+                            crate::records::null_locator(),
+                            false,
+                            compute,
+                        ),
+                    ));
+                } else {
+                    crate::um::heat(table, len, crate::um::Reader::Table);
+                    made.push((
+                        group.slot,
+                        self.scan(list, c, group, table, direct as u32, false, compute),
+                    ));
+                }
+            } else {
                 crate::um::heat(table, len, crate::um::Reader::Table);
+                made.push((
+                    group.slot,
+                    self.scan(list, c, group, table, direct as u32, false, compute),
+                ));
             }
-            made.push((
-                group.slot,
-                self.scan(list, c, group, table, direct as u32, false, compute),
-            ));
         }
         made
     }
@@ -3280,30 +3390,53 @@ impl State {
     }
 
     /// Snapshots only the slots named in `slots` (`by_descriptor`) of a
-    /// non-indexed compute UAV table into the ReBAR VRAM ring (`uav_aside`) so
-    /// subsequent CPU writes to `HEAP_COPY` cannot clobber in-flight dispatches
-    /// without paying PCIe GPU reads or copying unused slots.
+    /// non-indexed compute UAV table into the ReBAR VRAM ring (`uav_aside_table`)
+    /// so subsequent CPU writes to `HEAP_COPY` cannot clobber in-flight
+    /// dispatches without paying PCIe GPU reads or copying unused slots.
     fn beside_uav(&self, table: u64, n: u32, slots: &[(u32, usize)]) -> Option<u32> {
         let bytes = n as usize * 32;
-        let to = crate::records::uav_aside(bytes)?;
-        for &(k, _) in slots {
-            if k < n {
-                let off = k as usize * 32;
-                // SAFETY: `k < n`, both `table + off` and `to + off` are valid
-                // 32-byte slots and do not overlap.
-                unsafe { crate::records::copy_slots(table as usize + off, to + off, 32) };
-            }
-        }
-        Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
+        let (to, locator) = crate::records::uav_aside_table(bytes)?;
+        // SAFETY: `table` and `to` each hold `n * 32` valid bytes and do not overlap;
+        // `slots` (`group.by_descriptor`) is sorted and deduplicated by slot index.
+        unsafe { crate::records::copy_resolved_sparse_slots(table as usize, to, n, slots) };
+        Some(locator)
     }
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
+        self.beside_n(list, table, n, n, uncovered)
+    }
+
+    fn beside_n(
+        &mut self,
+        list: &HostList,
+        table: u64,
+        n: u32,
+        copy_n: u32,
+        uncovered: &[u32],
+    ) -> Option<u32> {
         let bytes = n as usize * 32;
-        let to = crate::records::aside(bytes)?;
-        // SAFETY: `bytes` is a multiple of 32 and `aside` never overlaps `table`.
-        unsafe { crate::records::copy_slots(table as usize, to, bytes) };
+        let copy_bytes = copy_n.min(n) as usize * 32;
+        let (to, locator) = crate::records::aside_table(bytes)?;
+        // SAFETY: `copy_bytes` is a multiple of 32 and `aside` never overlaps `table`.
+        unsafe { crate::records::copy_resolved_slots(table as usize, to, copy_bytes) };
+        if copy_bytes < bytes {
+            // SAFETY: remaining tail `[copy_bytes..bytes)` is inside the allocated ring slice.
+            unsafe { std::ptr::write_bytes((to + copy_bytes) as *mut u8, 0, bytes - copy_bytes) };
+            if victory_shader::emit::records_tsharp() {
+                // SAFETY: parallel `T#` mirror tail at `+TSHARP_DELTA * 32` is mapped in `HostHeap`.
+                unsafe {
+                    crate::records::fill_tsharp_null(
+                        to + victory_shader::emit::TSHARP_DELTA as usize * 32 + copy_bytes,
+                        bytes - copy_bytes,
+                    );
+                }
+            }
+        }
         for &k in uncovered {
-            let record = (to + k as usize * 32) as *mut [u32; 4];
+            if k >= copy_n {
+                continue;
+            }
+            let record = (to + k as usize * 32) as *mut [u32; 8];
             let moved = crate::records::place(table + u64::from(k) * 32).and_then(|(from, len)| {
                 let len = if len < 1 << 14 {
                     len
@@ -3312,19 +3445,36 @@ impl State {
                 };
                 let copy = crate::records::copy_aside(list, from, len)?;
                 crate::descriptor::constant_record(copy, len as u32)
+                    .map(|words| (words, copy, len as u32))
             });
-            let words = match moved {
-                Some([first, second]) => [
-                    crate::descriptor::VIEW_TAG,
-                    first,
-                    second,
-                    crate::records::BUFFER,
-                ],
-                None => [0; 4],
+            let mut words = match moved {
+                Some(([first, second], copy, len)) => {
+                    let (tail, high) =
+                        victory_shader::emit::record_range_words(first, second, copy, len);
+                    [
+                        crate::descriptor::VIEW_TAG,
+                        first,
+                        second,
+                        crate::records::BUFFER | high,
+                        tail[0],
+                        tail[1],
+                        tail[2],
+                        tail[3],
+                    ]
+                }
+                None => [0; 8],
             };
+            crate::records::encode_slot(&mut words, 0);
             unsafe { record.write(words) };
+            if victory_shader::emit::records_tsharp() {
+                let trecord = (to
+                    + victory_shader::emit::TSHARP_DELTA as usize * 32
+                    + k as usize * 32) as *mut [u32; 8];
+                // SAFETY: parallel `T#` slot inside `HostHeap` ring.
+                unsafe { trecord.write(crate::descriptor::host::tsharp_null_desc()) };
+            }
         }
-        Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
+        Some(locator)
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -5112,6 +5262,8 @@ impl State {
         use crate::host::rtstamps::Kind;
         if crate::pipeline::is_builder(self.pipeline as This) {
             Kind::Builder
+        } else if p.stages.iter().any(|s| s.translated().ray_queries.lifted() > 0) {
+            Kind::Lifted
         } else if p.stages.iter().any(|s| {
             s.translated()
                 .host
@@ -5143,6 +5295,12 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_drop(self.pipeline as This);
+            return;
+        }
+        // A call of the builder nothing reads the result of
+        // (`VICTORY_HW_RT_LEAN_BUILDER`): the whole call's stages.
+        if self.builder_skip && crate::pipeline::is_builder(self.pipeline as This) {
+            crate::builder_lean::dropped();
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
@@ -5225,12 +5383,17 @@ impl State {
                 self.sent.forget(true, param);
             }
         }
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().ray_queries);
+        }
         #[cfg(feature = "diagnostics")]
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
         #[cfg(feature = "diagnostics")]
-        let stamp = crate::host::rtstamps::before(&list.list);
+        let stamp = crate::host::rtstamps::before_kind(&list.list, || self.stamp_kind(p));
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
@@ -6301,6 +6464,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.mark_indexed();
             #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
@@ -6518,7 +6682,7 @@ impl State {
         self.follow(list, kind == DISPATCH, "before");
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH {
-            crate::host::rtstamps::before(&list.list)
+            crate::host::rtstamps::before_kind(&list.list, || self.stamp_kind(p))
         } else {
             None
         };
@@ -6607,6 +6771,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            return false;
+        }
+        if self.builder_skip && crate::pipeline::is_builder(self.pipeline as This) {
+            crate::builder_lean::dropped();
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
@@ -6941,6 +7109,14 @@ impl State {
                     _ => *run = Some(merge::Run::of(&call, epoch)),
                 }
             }
+        }
+        // (The title's traversal programs run indirect too: counted as a
+        // direct dispatch is.)
+        if kind == DISPATCH
+            && crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().ray_queries);
         }
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
