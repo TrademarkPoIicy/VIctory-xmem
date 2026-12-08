@@ -4758,3 +4758,24 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 
 - **Additional telemetry (`02:44:08..02:45:32`):** `picked_textures` max `touch_wait/settle/page_move = 0.0 / 0.0 / 0.0 ms`; `texture_late` deltas `new_texture 37.69 ms` (`0` `>50 ms`), `sharper_level 38.82 ms` (`0` `>50 ms`), `written_to_shown 16.69 ms` (`1` `>50 ms`, peak `78.7 ms`), `away_to_upload 147.02 ms`; second half (`42 s`, `1,848` frames) had `0` frames `>= 45 ms` (`max 44.8 ms`, worst 1 s `34.6 fps`). Clean `2560×1440` `screenshot.png`.
 - **Expectation vs. measured:** Matched expectation — zero steady-state regression (`41.6` avg / `29.0` 1% low / `24.2` 0.1% low vs `40.1 / 28.8 / 21.8`; draw-normalized `4–6k / 6–8k / 8–10k` flat within `0.4 fps`). The single `69.6 ms` frame at `02:44:36–37` coincided with a one-time uncached mesh PSO compile (`9aff566ca0fa7c98` / `ade80bd3184e52df`) and a 10-source decoration bake burst (`frame=21214..21224`), unrelated to `image_fence` or RADV image wait. Live existing-save-load check remains for manual play confirmation.
+
+## MAKO Renderer Frame Generation at 2x–5x (`VICTORY_MAKO`, `feat/mako-frame-gen`, 2026-12-08)
+
+AMD frame generation (`VICTORY_FIDELITYFX_FRAMEGEN`) shows one generated frame to each rendered one, at most. [MAKO Renderer](https://github.com/eugeniosegala/MAKO) 5.5 is a Vulkan layer outside the game whose MAKO FG model generates 1 to 4 (a total rate of 2x to 5x; its validator refuses 6). Larp already starts through it; this lets VIctory do the same from one setting.
+
+### What Changed (`0` shader/pipeline rewarm, `0` Mesa changes)
+- **`run.sh`:** with `VICTORY_MAKO=2..5` and `play`, the game starts through `mako-launch` (which sets `ENABLE_MAKO=1` and a private implicit-layer directory) with `MAKO_CONFIG=local/mako.toml`, copied from the new `config/mako.default.toml` on first use, and `MAKO_PROFILE="VIctory MAKO FG"`. At every start the profile's `multiplier` is set from `VICTORY_MAKO`; the rest of the file is the user's. AMD frame generation and lsfg-vk are unset for the run (frame generators do not stack). A value outside 2–5 or a missing `mako-launch` stops with a message; benchmarks unset `VICTORY_MAKO`.
+- **`apps/victory/src/run.rs`:** as for lsfg-vk, `ENABLE_MAKO=1` becomes `DISABLE_MAKO=1` in the Windows-side environment the pipeline workers inherit, and `VICTORY_LSFG=1`, so the native pipeline key stays the one saved by the last run without a layer (`pipeline::library`).
+- **Settings:** `VICTORY_MAKO` in `run.conf.default` (`F1` menu, choices `2|3|4|5`, unset is off), a curated Xmemlauncher entry under *Upscaling & Display* after *Direct Frame Generation Queue*, and a `README.md` row.
+
+### Offline Verification
+- `mako-cli validate -c config/mako.default.toml`: valid with `multiplier` 2, 3, 4 and 5; 6 refused (`multiplier must be between 2 and 5`).
+- `victory` and `victory-gpu` release builds: `0` warnings; clippy: nothing in the changed lines.
+- `victory-core`: **43 passed** (the menu's `the_real_defaults_file_parses`, `all_real_defaults_choices_round_trip`, `every_real_setting_has_a_name_and_a_section` read the new row). Launcher: **55 passed** (`test_all_repo_defaults_have_plain_english_metadata` covers the new entry).
+
+### Live Check (play sessions on Radeon AI PRO R9700 / RDNA 4, 2560x1440, `VICTORY_MAKO=3`; not a measured run)
+- `play-20261208-020047.log`, `play-20261208-021207.log`: `MAKO Renderer: using profile with name 'VIctory MAKO FG' (identified via override)`, `fg-model selected=MAKO FG V1.30`, `mako-fg operation=context-open width=2560 height=1440 outputs=2` (two generated to each rendered frame: 3x). MAKO's runtime state: `applied.multiplier 3`, `frame_generation_active true`.
+- `native pipeline key: the one saved by the last run without lsfg-vk` (3 times a run): `run` saw `ENABLE_MAKO`. `libmako-render.so` is mapped in the `victory.exe run` process.
+
+### Expected on a Measured Run `[inference]`
+- Rendered frames (`stats: frame`, `analyze.py`): the figure with AMD frame generation off, less MAKO FG's GPU time at 2560x1440. Frames shown: rendered × the multiplier while MAKO keeps up. Not measured yet: a `BENCH_USE_CONF=1` `downtown` run with `VICTORY_MAKO=3`, beside one with AMD frame generation.
