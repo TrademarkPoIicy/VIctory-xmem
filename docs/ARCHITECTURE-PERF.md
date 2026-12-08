@@ -4779,3 +4779,20 @@ AMD frame generation (`VICTORY_FIDELITYFX_FRAMEGEN`) shows one generated frame t
 
 ### Expected on a Measured Run `[inference]`
 - Rendered frames (`stats: frame`, `analyze.py`): the figure with AMD frame generation off, less MAKO FG's GPU time at 2560x1440. Frames shown: rendered × the multiplier while MAKO keeps up. Not measured yet: a `BENCH_USE_CONF=1` `downtown` run with `VICTORY_MAKO=3`, beside one with AMD frame generation.
+
+## F3 Panel: Frame Generator, and Rendered + Generated Frames (`feat/mako-frame-gen`, 2026-12-08)
+
+The panel counted rendered frames only, and its badge read `FG:OFF` under MAKO. It now names the generator and shows the frames on screen.
+
+### What Changed (`0` shader/pipeline rewarm, `0` Mesa changes)
+- **`framegen.rs`:** `generated_frames()` counts AMD frame generation's frames on both paths (the proxy's `generate` callback, the direct `generate_into`). `generation()` names the generator: `AMD direct`, `AMD`, `AMD idle`; `MAKO <n>x` or `MAKO off` from MAKO's runtime state (the newest `runtime-state/*.json` beside `MAKO_CONFIG`: `applied.multiplier`, `frame_generation_active`), read on a thread of its own every 2 s, as MAKO applies setting changes live, else `VICTORY_MAKO`; `lsfg-vk`. The badge says `FG:MAKO <n>x` or `FG:LSFG` instead of `FG:OFF`.
+- **`apps/victory/src/run.rs`:** `VICTORY_FG_LAYER=mako|lsfg` names the outside layer for the panel.
+- **`host/panel.rs`:** the header (and the `fps` mode) show rendered + generated frames, coloured by the rendered ones. In *Frames*, *Frame gen* replaces *Output* (the badge shows the size) and *Real + gen* follows: AMD's generated frames counted, MAKO's worked out from its applied rate and marked `~` (the game never sees them).
+
+### Offline Verification
+- `framegen::tests`: **6 passed**, among them the new `mako_state_gives_the_applied_rate_not_the_requested_one` (compact and pretty JSON, requested ≠ applied, missing keys).
+- `panel::tests::preview --ignored`: rendered at 1080p, 1440p and 2160p in the full, compact and `fps` modes; the rows fit (checked on the 1440p images: `28.2 FPS` = `9.4 + ~18.8` for MAKO 3x, `15.6 FPS` = `7.8 + 7.8` for AMD direct).
+- `victory-gpu` full suite: **430 passed, 7 failed**, the same 7 as the baseline `f31bd1a` built and run the same way on this machine (Radeon AI PRO R9700 / RDNA 4, the game running on the card): the 6 known, and `indirect::tests::card_runs_wide_indirect_dispatches`, which fails on the baseline too. A first run also failed `query::tests::host_nested_and_unclosed_occlusion_queries_land_cleanly` (an occlusion value read back as garbage); it passed 10 of 10 alone on both builds and in two more full runs `[inference: flaky beside the running game]`.
+
+### Expected `[inference]`
+- No frame-time change: one atomic add per generated frame; the file read is off the present path.

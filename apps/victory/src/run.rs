@@ -95,6 +95,8 @@ pub fn run(
             std::env::remove_var("LSFGVK_PROFILE");
             std::env::remove_var("LSFG_PROCESS");
             std::env::set_var("VICTORY_LSFG", "1");
+            // For the overlay's frame generation tag (framegen::hud_tag).
+            std::env::set_var("VICTORY_FG_LAYER", "lsfg");
         }
     }
     // MAKO Renderer (run.sh's VICTORY_MAKO: started through mako-launch, which sets ENABLE_MAKO), the same
@@ -106,6 +108,7 @@ pub fn run(
             std::env::set_var("DISABLE_MAKO", "1");
             std::env::remove_var("ENABLE_MAKO");
             std::env::set_var("VICTORY_LSFG", "1");
+            std::env::set_var("VICTORY_FG_LAYER", "mako");
         }
     }
     if execute {
